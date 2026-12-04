@@ -2,6 +2,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_project, rate_limit_api
@@ -46,6 +47,9 @@ def create_new_baseline(
         baseline = create_baseline(db, run_id, request.name, request.description, project_id=project.id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A baseline with this name or run already exists") from exc
 
     return BaselineResponse(
         baseline_id=baseline.id,

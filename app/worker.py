@@ -7,7 +7,7 @@ from arq.connections import RedisSettings
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_production_settings
 from app.core.enums import JobStatus
 from app.db.models import EvaluationJob, EvaluationRun  # noqa: F401
 from app.observability import metrics
@@ -115,7 +115,7 @@ async def process_evaluation_job(ctx: dict, job_id: str, max_retries: int = 3) -
 
             except Exception as item_exc:
                 logger.exception("Item %d failed in job %s", i, job_id)
-                batch_results.append({"index": i, "status": "failed", "error": str(item_exc)})
+                batch_results.append({"index": i, "status": "failed", "error": type(item_exc).__name__})
                 failed += 1
                 db.rollback()
 
@@ -153,9 +153,9 @@ async def process_evaluation_job(ctx: dict, job_id: str, max_retries: int = 3) -
             if job:
                 job.status = JobStatus.FAILED
                 job.completed_at = datetime.now(timezone.utc)
-                job.error_message = str(exc)[:1000]
+                job.error_message = f"Job failed: {type(exc).__name__}"
                 db.commit()
-            set_job_state(job_id, JobStatus.FAILED, error=str(exc)[:500])
+            set_job_state(job_id, JobStatus.FAILED, error=type(exc).__name__)
         except Exception:
             logger.exception("Failed to update job %s failure state", job_id)
 
@@ -164,7 +164,7 @@ async def process_evaluation_job(ctx: dict, job_id: str, max_retries: int = 3) -
             raise  # arq will retry
 
         metrics.inc_jobs_failed()
-        return {"status": "failed", "error": str(exc)[:500]}
+        return {"status": "failed", "error": type(exc).__name__}
 
     finally:
         db.close()
@@ -172,6 +172,9 @@ async def process_evaluation_job(ctx: dict, job_id: str, max_retries: int = 3) -
 
 async def startup(ctx: dict) -> None:
     """Worker startup hook."""
+    problems = validate_production_settings(settings)
+    if problems:
+        raise RuntimeError("Insecure production configuration: " + "; ".join(problems))
     # Expose a Prometheus metrics endpoint so Prometheus can scrape the worker
     # at worker:8000/metrics (see config/prometheus.yml). Runs in a background
     # thread and does not interfere with the arq asyncio event loop.

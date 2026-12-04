@@ -17,7 +17,7 @@ from app.api.routes import (
     profiles,
     runs,
 )
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_production_settings
 from app.observability import metrics
 from app.observability.logging import configure_structured_logging
 from app.observability.tracing import init_tracing
@@ -39,6 +39,10 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifecycle — startup/shutdown hooks."""
+    problems = validate_production_settings(settings)
+    if problems:
+        # Fail safe: refuse to start with an insecure production configuration.
+        raise RuntimeError("Insecure production configuration: " + "; ".join(problems))
     if settings.OPENTELEMETRY_ENABLED:
         # Safe no-op if OpenTelemetry packages are not installed.
         init_tracing(settings.OPENTELEMETRY_ENDPOINT or None, service_name="llm-eval-api")
@@ -63,7 +67,7 @@ def create_app() -> FastAPI:
         allow_origins=settings.CORS_ORIGINS,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE"],
-        allow_headers=["*"],
+        allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-Admin-Token", "X-Request-ID"],
         expose_headers=["X-Request-ID"],
     )
 

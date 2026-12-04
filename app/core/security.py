@@ -33,3 +33,10 @@ def hash_api_key(key: str) -> str:
 def verify_api_key(key: str, key_hash: str) -> bool:
     """Verify an API key against its hash (constant-time comparison)."""
     return hmac.compare_digest(hash_api_key(key), key_hash)
+
+
+def verify_admin_token(supplied: str, expected: str) -> bool:
+    """Constant-time comparison of the admin token. Empty expected never matches."""
+    if not expected or not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode(), expected.encode())

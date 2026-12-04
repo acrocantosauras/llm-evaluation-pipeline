@@ -14,12 +14,13 @@ def health_check() -> dict:
 
 
 @router.get("/ready")
-def readiness_check(db: Session = Depends(get_db)) -> dict:
-    """Readiness check — verifies database connectivity."""
+def readiness_check(response: Response, db: Session = Depends(get_db)) -> dict:
+    """Readiness check — verifies database connectivity (503 when not ready)."""
     try:
         db.execute(text("SELECT 1"))
         return {"status": "ready", "database": "connected"}
     except Exception:
+        response.status_code = 503
         return {"status": "not ready", "database": "disconnected"}
 
 

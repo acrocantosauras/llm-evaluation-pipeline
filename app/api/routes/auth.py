@@ -8,12 +8,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.api.deps import require_admin
 from app.core.security import generate_api_key, hash_api_key, key_prefix
 from app.db.models import ApiKey, Project
 from app.db.session import get_db
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api/v1", tags=["auth"])
+router = APIRouter(prefix="/api/v1", tags=["auth"], dependencies=[Depends(require_admin)])
 
 
 class ProjectCreate(BaseModel):

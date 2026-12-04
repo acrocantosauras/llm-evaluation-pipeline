@@ -6,8 +6,8 @@ API key-based authentication using SHA-256 hashed keys.
 
 ### How It Works
 
-1. **Create a project**: `POST /api/v1/projects`
-2. **Generate API key**: `POST /api/v1/projects/{id}/api-keys`
+1. **Create a project**: `POST /api/v1/projects` (requires `X-Admin-Token`)
+2. **Generate API key**: `POST /api/v1/projects/{id}/api-keys` (requires `X-Admin-Token`)
    - Full key returned ONCE (e.g., `llm_eval_abc123...`)
    - Stored hash: `SHA-256(key)`
 3. **Authenticate requests**: Include in header
@@ -16,6 +16,11 @@ API key-based authentication using SHA-256 hashed keys.
    # or
    Authorization: Bearer llm_eval_abc123...
    ```
+
+### Admin token
+Project and API-key management (`/api/v1/projects/**`) is guarded by `ADMIN_API_TOKEN`
+(`X-Admin-Token`, constant-time comparison). In production/ci the endpoints return 503 if the
+token is unset; in production the API/worker refuse to start if it is shorter than 24 chars.
 
 ### Development Mode
 When `APP_ENV=development`, unauthenticated requests are allowed

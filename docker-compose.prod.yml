@@ -1,9 +1,47 @@
+# Production stack: postgres, redis, one-shot migrate, api, worker, dashboard,
+# prometheus, grafana.
+#
+# Exposure model (nothing is public by default):
+#   dashboard  -> ${DASHBOARD_BIND:-127.0.0.1}:3000   (put a TLS reverse proxy in front)
+#   api        -> ${API_BIND:-127.0.0.1}:8000          (dashboard reaches it on the internal network)
+#   prometheus -> 127.0.0.1:9090 ; grafana -> 127.0.0.1:3001
+#   postgres, redis, worker: internal network only.
+#
+# Required variables (compose refuses to start without them): see .env.production.example
+#   POSTGRES_PASSWORD, ADMIN_API_TOKEN, GRAFANA_PASSWORD, DASHBOARD_USER, DASHBOARD_PASSWORD
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-llm_eval}
+  REDIS_URL: redis://redis:6379/0
+  APP_ENV: production
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:?Set ADMIN_API_TOKEN (>=24 chars)}
+  CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000"]}
+  PROMETHEUS_ENABLED: "true"
+  OPENTELEMETRY_ENABLED: ${OPENTELEMETRY_ENABLED:-false}
+  OPENTELEMETRY_ENDPOINT: ${OPENTELEMETRY_ENDPOINT:-http://localhost:4317}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+  WORKER_MAX_RETRIES: ${WORKER_MAX_RETRIES:-3}
+  RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-100}
+  RATE_LIMIT_WINDOW: ${RATE_LIMIT_WINDOW:-60}
+  RATE_LIMIT_FAIL_CLOSED: ${RATE_LIMIT_FAIL_CLOSED:-false}
+  JUDGE_PROVIDER: ${JUDGE_PROVIDER:-openai}
+  JUDGE_MODEL: ${JUDGE_MODEL:-gpt-4o-mini}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+x-app-hardening: &app-hardening
+  # tini as PID 1: reaps zombies (health-check probes, uvicorn children) and forwards SIGTERM.
+  init: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
 services:
-  # ── PostgreSQL ──────────────────────────────────────────────────────────────
-  # NOT published to the host: reachable only on the internal Docker network.
-  # For ad-hoc debugging use: docker compose exec postgres psql ...
+  # Internal network only (no `ports:`). Debug with: docker compose exec postgres psql ...
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.6-alpine
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-llm_eval}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
@@ -11,63 +49,55 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-llm_eval}"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
-  # ── Redis ───────────────────────────────────────────────────────────────────
-  # NOT published to the host: reachable only on the internal Docker network.
+  # Internal network only. AOF persistence so queued jobs survive restarts.
   redis:
-    image: redis:7-alpine
-    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    image: redis:7.4.1-alpine
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
-  # ── Database Migrations (runs once per deployment, serialized) ─────────────
-  # Application replicas MUST NOT run migrations concurrently at startup.
-  # This one-shot service is the only place `alembic upgrade head` runs.
+  # One-shot: the ONLY place `alembic upgrade head` runs. api/worker wait for it
+  # to exit 0 (service_completed_successfully), so replicas never race on DDL.
   migrate:
     build:
       context: .
       dockerfile: Dockerfile
-    command: sh -c "alembic upgrade head"
+    image: llm-eval-backend:local
+    command: ["alembic", "upgrade", "head"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-llm_eval}
     depends_on:
       postgres:
         condition: service_healthy
+    <<: *app-hardening
     restart: "no"
 
-  # ── FastAPI Application ─────────────────────────────────────────────────────
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    # No migration here — see the `migrate` service. Safe to scale to N replicas.
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${API_WORKERS:-2}
-    environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-llm_eval}
-      REDIS_URL: redis://redis:6379/0
-      APP_ENV: production
-      LOG_LEVEL: info
-      CORS_ORIGINS: '["http://localhost:3000"]'
-      PROMETHEUS_ENABLED: "true"
-      OPENTELEMETRY_ENABLED: "${OPENTELEMETRY_ENABLED:-false}"
-      OPENTELEMETRY_ENDPOINT: "${OPENTELEMETRY_ENDPOINT:-}"
-      WORKER_CONCURRENCY: "${WORKER_CONCURRENCY:-2}"
-      WORKER_MAX_RETRIES: "${WORKER_MAX_RETRIES:-3}"
-      RATE_LIMIT_REQUESTS: "${RATE_LIMIT_REQUESTS:-100}"
-      RATE_LIMIT_WINDOW: "${RATE_LIMIT_WINDOW:-60}"
+    image: llm-eval-backend:local
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${API_WORKERS:-1} --no-server-header
+    environment: *app-env
     ports:
-      - "${API_PORT:-8000}:8000"
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-8000}:8000"
     volumes:
       - hf_cache:/home/appuser/.cache/huggingface
+    tmpfs:
+      - /tmp
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -76,28 +106,22 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4)"]
       interval: 15s
       timeout: 5s
-      retries: 3
-      start_period: 180s
+      retries: 5
+      start_period: 600s  # first boot downloads ML models into hf_cache
+    <<: *app-hardening
     restart: unless-stopped
 
-  # ── Background Worker ──────────────────────────────────────────────────────
   worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: llm-eval-backend:local
     command: python -m app.worker
-    environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-llm_eval}
-      REDIS_URL: redis://redis:6379/0
-      APP_ENV: production
-      LOG_LEVEL: info
-      WORKER_CONCURRENCY: "${WORKER_CONCURRENCY:-2}"
-      WORKER_MAX_RETRIES: "${WORKER_MAX_RETRIES:-3}"
+    environment: *app-env
     volumes:
       - hf_cache:/home/appuser/.cache/huggingface
+    tmpfs:
+      - /tmp
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -105,40 +129,79 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      # The worker serves Prometheus metrics on :8000 from its startup hook.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/metrics', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    <<: *app-hardening
     restart: unless-stopped
 
-  # ── Prometheus ──────────────────────────────────────────────────────────────
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    image: llm-eval-dashboard:local
+    environment:
+      API_URL: http://api:8000
+      # Server-side only; never bundled into browser JS. Create it after first boot
+      # (see docs/deployment.md "First-time bootstrap"), then `up -d dashboard`.
+      EVAL_API_KEY: ${EVAL_API_KEY:-}
+      DASHBOARD_USER: ${DASHBOARD_USER:?Set DASHBOARD_USER}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?Set DASHBOARD_PASSWORD}
+    ports:
+      - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    tmpfs:
+      - /tmp
+    <<: *app-hardening
+    restart: unless-stopped
+
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v2.55.1
     volumes:
       - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
     ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.retention.time=30d"
+    depends_on:
+      - api
+      - worker
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
-  # ── Grafana ─────────────────────────────────────────────────────────────────
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.3.1
     environment:
-      # Required secret — deployment fails fast rather than starting with a known default.
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      # Required secret - deployment fails fast rather than starting with a known default.
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Set GRAFANA_PASSWORD in .env}
       GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
     volumes:
       - grafana_data:/var/lib/grafana
       - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
-      - "${GRAFANA_PORT:-3001}:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
     depends_on:
       - prometheus
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
 volumes:
   postgres_data:
+  redis_data:
   prometheus_data:
   grafana_data:
   hf_cache:

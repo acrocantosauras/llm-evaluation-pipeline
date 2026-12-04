@@ -422,38 +422,25 @@ The workflow turns AI-quality regressions into an automated CI signal by evaluat
 
 ## Production Deployment
 
-### Required secrets (never committed)
-
-| Secret | Used by | Notes |
-|--------|---------|-------|
-| `POSTGRES_PASSWORD` | prod compose | Required — compose fails fast if missing |
-| `GRAFANA_PASSWORD` | prod compose | Required — no known defaults (`admin/admin`) are accepted |
-| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | judge profile | Only needed for `profile=judge` |
-| API keys | clients | Created via `POST /api/v1/projects/{id}/api-keys`; shown exactly once |
-
-### Deployment sequence (migrations)
-
-Migrations are **decoupled from application startup** in production to avoid a migration race when scaling API replicas:
-
-1. `docker compose -f docker-compose.prod.yml up -d postgres redis`
-2. `docker compose -f docker-compose.prod.yml up migrate` — one-shot,
-   serialized `alembic upgrade head`; exits non-zero on failure
-3. `docker compose -f docker-compose.prod.yml up -d api worker` — these wait on
-   `migrate: service_completed_successfully`; safe to scale to N replicas
-
-The local development compose file keeps the convenient `alembic upgrade head && uvicorn` startup for single-instance development, while production separates migrations from application startup to support safe horizontal scaling.
-
-### Network isolation
-
-In `docker-compose.prod.yml`, Postgres (5432) and Redis (6379) are **not** published to the host — only the internal Docker network. The only published ports are the intended entry points: API (8000), Grafana, Prometheus.
-
-For ad-hoc DB access:
+The full production stack (Postgres, Redis, one-shot migrations, API, arq worker, Next.js
+dashboard, Prometheus, Grafana) is defined in `docker-compose.prod.yml`. See
+**[docs/deployment.md](docs/deployment.md)** for architecture, required environment
+variables, bootstrap, monitoring, backup/recovery and troubleshooting.
 
 ```bash
-docker compose exec postgres psql ...
+cp .env.production.example .env      # fill in the REQUIRED secrets
+docker compose -f docker-compose.prod.yml build
+docker compose -f docker-compose.prod.yml up -d --wait
+python scripts/smoke_test.py         # see docs/deployment.md for its env vars
 ```
 
-Put a TLS-terminating reverse proxy (Caddy/nginx/ALB) in front of the API port for public deployments.
+Key points:
+
+- `migrate` runs `alembic upgrade head` once; `api` and `worker` start only after it exits 0.
+- Required secrets: `POSTGRES_PASSWORD`, `ADMIN_API_TOKEN`, `GRAFANA_PASSWORD`, `DASHBOARD_USER`, `DASHBOARD_PASSWORD`.
+- Project / API-key management endpoints require the `X-Admin-Token` header (`ADMIN_API_TOKEN`); they are disabled if it is not set in production.
+- Postgres/Redis/worker publish no ports; API, dashboard, Prometheus and Grafana bind to `127.0.0.1` by default.
+- The API and worker refuse to start with an insecure production configuration.
 
 ## Future Production Infrastructure
 
