@@ -165,6 +165,7 @@ services:
     image: prom/prometheus:v2.55.1
     volumes:
       - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./config/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus_data:/prometheus
     ports:
       - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
@@ -199,9 +200,77 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
+  # Scheduled logical backups: pg_dump (custom format) every BACKUP_INTERVAL_SECONDS,
+  # keeping BACKUP_RETENTION_DAYS of files in the db_backups volume. Copy them
+  # off the host too (see docs/deployment.md) - a backup on the same disk is not enough.
+  backup:
+    image: postgres:16.6-alpine
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-llm_eval}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        while true; do
+          f="/backups/llm_eval-$$(date -u +%Y%m%dT%H%M%SZ).dump"
+          if pg_dump -Fc -f "$$f.partial"; then
+            mv "$$f.partial" "$$f"
+            echo "backup ok: $$f ($$(du -h "$$f" | cut -f1))"
+          else
+            rm -f "$$f.partial"
+            echo "backup FAILED" >&2
+          fi
+          find /backups -name 'llm_eval-*.dump' -mtime +$$BACKUP_RETENTION_DAYS -delete
+          sleep "$$BACKUP_INTERVAL_SECONDS"
+        done
+    volumes:
+      - db_backups:/backups
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # HTTPS reverse proxy - opt in with:  docker compose -f docker-compose.prod.yml --profile tls up -d
+  # Requires DASHBOARD_DOMAIN, API_DOMAIN and ACME_EMAIL in .env, DNS A/AAAA records
+  # pointing at this host, and ports 80/443 open. The only service bound to 0.0.0.0.
+  caddy:
+    image: caddy:2.11.9-alpine
+    profiles: ["tls"]
+    environment:
+      DASHBOARD_DOMAIN: ${DASHBOARD_DOMAIN:-}
+      API_DOMAIN: ${API_DOMAIN:-}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      dashboard:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   redis_data:
   prometheus_data:
   grafana_data:
   hf_cache:
+  db_backups:
+  caddy_data:
+  caddy_config:

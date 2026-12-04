@@ -1,0 +1,73 @@
+# Alert rules evaluated by Prometheus. They appear under Status -> Alerts in the
+# Prometheus UI (127.0.0.1:9090/alerts). To get notified (email/Slack/PagerDuty),
+# add an Alertmanager and point `alerting:` in config/prometheus.yml at it.
+groups:
+  - name: llm-eval-availability
+    rules:
+      - alert: ApiDown
+        expr: up{job="llm-eval-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API is down or not scrapeable"
+          description: "Prometheus has not scraped {{ $labels.instance }} for 2 minutes."
+
+      - alert: WorkerDown
+        expr: up{job="llm-eval-worker"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Evaluation worker is down"
+          description: "No metrics from {{ $labels.instance }} for 2 minutes; async jobs are not being processed."
+
+  - name: llm-eval-errors
+    rules:
+      - alert: ApiHighErrorRate
+        expr: |
+          sum(rate(llm_eval_api_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(llm_eval_api_requests_total[5m])), 1e-9) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of API requests are failing (5xx)"
+          description: "5xx ratio is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: ApiSlowRequests
+        expr: |
+          histogram_quantile(0.95, sum(rate(llm_eval_api_request_duration_seconds_bucket[5m])) by (le)) > 5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p95 latency above 5s"
+          description: "p95 request latency is {{ $value | humanizeDuration }}."
+
+      - alert: EvaluationJobsFailing
+        expr: increase(llm_eval_jobs_failed_total[30m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Async evaluation jobs failed permanently"
+          description: "{{ $value }} job(s) exhausted their retries in the last 30 minutes."
+
+      - alert: RateLimiterUnavailable
+        expr: increase(llm_eval_rate_limit_failures_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rate limiter cannot reach Redis"
+          description: "Rate limiting is failing open (or returning 503 if RATE_LIMIT_FAIL_CLOSED=true)."
+
+      - alert: JudgeFailures
+        expr: increase(llm_eval_judge_failures_total[15m]) > 5
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM-as-judge calls are failing"
+          description: "{{ $value }} judge failures in 15 minutes; check provider API keys and quotas."

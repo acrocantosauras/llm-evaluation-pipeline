@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 
 export const metadata: Metadata = {
   title: "LLM Evaluation Dashboard",
@@ -34,39 +35,39 @@ export default function RootLayout({
           }}
         >
           <strong style={{ fontSize: "18px" }}>🔍 LLM Eval</strong>
-          <a href="/" style={{ color: "#e0e0e0", textDecoration: "none" }}>
+          <Link href="/" style={{ color: "#e0e0e0", textDecoration: "none" }}>
             Overview
-          </a>
-          <a
+          </Link>
+          <Link
             href="/runs"
             style={{ color: "#e0e0e0", textDecoration: "none" }}
           >
             Runs
-          </a>
-          <a
+          </Link>
+          <Link
             href="/jobs"
             style={{ color: "#e0e0e0", textDecoration: "none" }}
           >
             Jobs
-          </a>
-          <a
+          </Link>
+          <Link
             href="/gates"
             style={{ color: "#e0e0e0", textDecoration: "none" }}
           >
             Quality Gates
-          </a>
-          <a
+          </Link>
+          <Link
             href="/baselines"
             style={{ color: "#e0e0e0", textDecoration: "none" }}
           >
             Baselines
-          </a>
-          <a
+          </Link>
+          <Link
             href="/profiles"
             style={{ color: "#e0e0e0", textDecoration: "none" }}
           >
             Profiles
-          </a>
+          </Link>
         </nav>
         <main style={{ maxWidth: "1200px", margin: "0 auto", padding: "24px" }}>
           {children}

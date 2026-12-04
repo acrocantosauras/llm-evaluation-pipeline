@@ -52,8 +52,8 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -e ".[dev]"
+          pip install -r requirements.txt -c constraints.txt
+          pip install -e ".[dev]" -c constraints.txt
 
       - name: Lint
         run: |
@@ -109,8 +109,8 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -e ".[dev]"
+          pip install -r requirements.txt -c constraints.txt
+          pip install -e ".[dev]" -c constraints.txt
 
       - name: Initialize database
         env:

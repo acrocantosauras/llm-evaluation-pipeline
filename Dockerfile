@@ -2,12 +2,13 @@ FROM python:3.11.11-slim-bookworm
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY requirements.txt constraints.txt ./
 # CPU-only torch first (the default Linux wheel bundles ~2.5 GB of CUDA libs
 # that this service never uses); requirements.txt then sees torch as satisfied.
+# constraints.txt pins every package to known-good versions (reproducible builds).
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir torch --extra-index-url https://download.pytorch.org/whl/cpu && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir torch -c constraints.txt --extra-index-url https://download.pytorch.org/whl/cpu && \
+    pip install --no-cache-dir -r requirements.txt -c constraints.txt
 
 COPY . .
 
