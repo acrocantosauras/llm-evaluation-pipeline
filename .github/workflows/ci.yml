@@ -50,9 +50,9 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements.txt
-          pip install -e ".[dev]"
+          pip install torch -c constraints.txt --extra-index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt -c constraints.txt
+          pip install -e ".[dev]" -c constraints.txt
       - name: Ruff lint
         run: ruff check .
       - name: Ruff format check
