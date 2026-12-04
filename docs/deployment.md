@@ -4,7 +4,7 @@
 
 ```
             Internet
-               │  (TLS reverse proxy: Caddy / nginx / ALB — NOT included)
+               │  caddy (HTTPS, Let's Encrypt) — optional `--profile tls`
                ▼
    ┌────────────────────┐   server-side proxy adds X-API-Key
    │ dashboard (Next.js)│ ───────────────────────────────┐
@@ -21,7 +21,8 @@
 
 Only the dashboard (and optionally the API) are meant to be reachable from outside, and
 by default everything that is published binds to `127.0.0.1`. Postgres, Redis, the worker
-and migrate publish no ports.
+and migrate publish no ports. With the `tls` profile, Caddy is the single public entry
+point on ports 80/443. A `backup` service writes scheduled `pg_dump` files.
 
 ## Local development
 
@@ -95,6 +96,26 @@ regression detection, the dashboard proxy, Prometheus targets and Grafana provis
 The first evaluation downloads ML models (cached in the `hf_cache` volume), so allow a
 few minutes (`JOB_TIMEOUT`, default 600 s).
 
+### 5. HTTPS (public deployment)
+
+Point DNS for two names at the server (e.g. `dashboard.example.com`, `api.example.com`),
+open ports 80 and 443, then set in `.env`:
+
+```bash
+DASHBOARD_DOMAIN=dashboard.example.com
+API_DOMAIN=api.example.com
+ACME_EMAIL=you@example.com
+```
+
+```bash
+docker compose -f docker-compose.prod.yml --profile tls up -d --wait
+```
+
+Caddy obtains and renews Let's Encrypt certificates automatically, redirects HTTP to
+HTTPS, adds security headers (HSTS, nosniff, frame-deny) and returns 404 for `/metrics`
+on the API domain. Keep `API_BIND`/`DASHBOARD_BIND` at `127.0.0.1`: Caddy reaches the
+services over the internal network. Add `--profile tls` to every later `up`/`down`.
+
 ### Monitoring
 
 - Prometheus: `http://127.0.0.1:9090` → Status → Targets (`llm-eval-api`, `llm-eval-worker`).
@@ -102,7 +123,11 @@ few minutes (`JOB_TIMEOUT`, default 600 s).
   `GRAFANA_PASSWORD`); the Prometheus datasource and the "LLM Eval" dashboard are provisioned.
 - Reach them remotely with an SSH tunnel (`ssh -L 3001:127.0.0.1:3001 host`) or a
   authenticated reverse proxy. Do not publish them with `0.0.0.0`.
-- `/metrics` on the API is unauthenticated; block it at your reverse proxy for external traffic.
+- `/metrics` on the API is unauthenticated; the bundled Caddy config blocks it publicly.
+- Alert rules (`config/prometheus/alerts.yml`): API down, worker down, 5xx rate > 5%,
+  p95 latency > 5 s, jobs failing permanently, rate limiter unable to reach Redis, LLM-judge
+  failures. They show under Prometheus → Alerts. **No notifications are sent** until you add
+  an Alertmanager (email/Slack/PagerDuty) and an `alerting:` block in `config/prometheus.yml`.
 - Keep `API_WORKERS=1` unless you configure prometheus multiprocess mode — with several
   uvicorn workers each scrape sees only one process's counters.
 - OpenTelemetry: set `OPENTELEMETRY_ENABLED=true` and `OPENTELEMETRY_ENDPOINT` (collector
@@ -118,12 +143,25 @@ Rollback of one revision: `docker compose -f docker-compose.prod.yml run --rm mi
 
 ### Backup and recovery
 
+The `backup` service runs `pg_dump -Fc` every `BACKUP_INTERVAL_SECONDS` (default 24 h) into
+the `db_backups` volume and deletes files older than `BACKUP_RETENTION_DAYS` (default 14).
+Check it with `docker compose -f docker-compose.prod.yml logs backup` ("backup ok: ...").
+
+**Copy backups off the server**: a dump on the same disk does not survive losing the disk.
+
 ```bash
-# Backup (custom format, compressed)
+# List / copy a dump to the host, then ship it elsewhere (S3, another machine, ...)
+docker compose -f docker-compose.prod.yml exec backup ls -lh /backups
+docker compose -f docker-compose.prod.yml cp backup:/backups/llm_eval-YYYYMMDDTHHMMSSZ.dump ./
+# One-off manual backup
 docker compose -f docker-compose.prod.yml exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > backup-$(date +%F).dump
-# Restore into a running stack
-docker compose -f docker-compose.prod.yml exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < backup-YYYY-MM-DD.dump
+# Restore into a running stack (stop api/worker first so nothing writes during the restore)
+docker compose -f docker-compose.prod.yml stop api worker
+docker compose -f docker-compose.prod.yml exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < backup.dump
+docker compose -f docker-compose.prod.yml start api worker
 ```
+
+Test a restore periodically (e.g. into a scratch database with `createdb` + `pg_restore`).
 
 All results live in PostgreSQL (`postgres_data` volume) — back it up and test restores.
 Redis (`redis_data`, AOF) holds the arq queue and transient job state; if lost, in-flight
@@ -152,10 +190,8 @@ jobs must be resubmitted but no results are lost. Grafana state is in `grafana_d
 
 ## Known limitations
 
-- No TLS termination, WAF or public cloud config is included — put a reverse proxy in front.
+- No WAF, cloud-specific config or off-host backup shipping is included.
+- Alert rules exist but no Alertmanager / notification channel is configured.
 - The dashboard is read-mostly; it has no UI for creating projects/keys or submitting evaluations.
 - `GET /api/v1/datasets` is a stub (HTTP 501).
-- Next.js 14.2.35 is the latest 14.x; `npm audit` still lists advisories fixed only in
-  Next 15/16 (mostly image optimizer / specific features the dashboard does not use).
-  Upgrading the major version is a follow-up.
 - Prometheus multiprocess mode is not configured (see Monitoring).

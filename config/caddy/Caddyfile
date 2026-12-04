@@ -1,0 +1,35 @@
+# HTTPS entry point (enabled with `--profile tls`). Caddy obtains and renews
+# Let's Encrypt certificates automatically for the domains below; ports 80 and
+# 443 on the host must be reachable from the internet and DNS must point here.
+{
+	email {$ACME_EMAIL}
+}
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+# Dashboard (Basic auth is enforced by the dashboard itself).
+{$DASHBOARD_DOMAIN} {
+	import security_headers
+	encode zstd gzip
+	reverse_proxy dashboard:3000
+}
+
+# Public API for programmatic clients (CI pipelines, SDKs).
+{$API_DOMAIN} {
+	import security_headers
+	encode zstd gzip
+
+	# Prometheus scrapes /metrics on the internal network; never expose it.
+	@internal path /metrics /metrics/*
+	respond @internal 404
+
+	reverse_proxy api:8000
+}

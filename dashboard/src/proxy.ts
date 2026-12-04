@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
-// Optional HTTP Basic auth gate for the whole dashboard (pages AND the /api proxy,
+// Next.js 16 "proxy" (formerly middleware): optional HTTP Basic auth gate for the whole dashboard (pages AND the /api proxy,
 // which attaches the backend API key). Enabled when DASHBOARD_USER and
 // DASHBOARD_PASSWORD are set; the production compose file makes them mandatory.
 // /healthz stays open so container health checks work without credentials.
@@ -12,14 +12,11 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export function middleware(req: NextRequest) {
-  // Dynamic keys on purpose: `process.env.NAME` is inlined at BUILD time in the
-  // edge runtime (so a runtime-provided password would be ignored). Reading via a
-  // variable key keeps the lookup at request time.
-  const env = process.env as Record<string, string | undefined>;
-  const key = (n: string) => env[n];
-  const user = key("DASHBOARD_USER");
-  const pass = key("DASHBOARD_PASSWORD");
+export function proxy(req: NextRequest) {
+  // Read at request time (proxy runs on the Node.js runtime in Next 16), so the
+  // credentials come from the container environment, not the build.
+  const user = process.env.DASHBOARD_USER;
+  const pass = process.env.DASHBOARD_PASSWORD;
   if (!user || !pass) return NextResponse.next();
   if (req.nextUrl.pathname === "/healthz") return NextResponse.next();
 

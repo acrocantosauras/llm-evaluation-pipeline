@@ -1,5 +1,6 @@
 "use client";
 
+import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import type { EvaluationRun, MetricResult } from "@/lib/api";
 
@@ -56,18 +57,15 @@ function MetricBar({
   );
 }
 
-export default function RunDetailPage({
-  params,
-}: {
-  params: { id: string };
-}) {
+export default function RunDetailPage() {
+  const { id } = useParams<{ id: string }>();
   const [run, setRun] = useState<EvaluationRun | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     async function load() {
       try {
-        const res = await fetch(`/api/v1/runs/${params.id}`);
+        const res = await fetch(`/api/v1/runs/${encodeURIComponent(id)}`);
         if (!res.ok) throw new Error(`Run not found (${res.status})`);
         setRun(await res.json());
       } catch (e: unknown) {
@@ -75,7 +73,7 @@ export default function RunDetailPage({
       }
     }
     load();
-  }, [params.id]);
+  }, [id]);
 
   if (error) {
     return (

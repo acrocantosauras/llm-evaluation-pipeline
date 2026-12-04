@@ -122,6 +122,20 @@ jobs:
               assert not s["image"].endswith(":latest"), f"{name} uses a floating tag"
           print("production exposure checks OK")
           PY
+      - name: Prometheus config and alert rules
+        run: |
+          docker run --rm --entrypoint sh -v "$PWD/config:/cfg:ro" prom/prometheus:v2.55.1 -c             "sed 's#/etc/prometheus/alerts.yml#/cfg/prometheus/alerts.yml#' /cfg/prometheus.yml > /tmp/p.yml && promtool check config /tmp/p.yml"
+      - name: Caddyfile (HTTPS proxy) is valid
+        run: |
+          docker run --rm -e DASHBOARD_DOMAIN=dash.example.com -e API_DOMAIN=api.example.com -e ACME_EMAIL=ops@example.com             -v "$PWD/config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9-alpine             caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: TLS profile renders
+        env:
+          POSTGRES_PASSWORD: ci-dummy-postgres-password
+          ADMIN_API_TOKEN: ci-dummy-admin-token-0123456789abcdef
+          GRAFANA_PASSWORD: ci-dummy-grafana-password
+          DASHBOARD_USER: ci
+          DASHBOARD_PASSWORD: ci-dummy-dashboard-password
+        run: docker compose -f docker-compose.prod.yml --profile tls config -q
 
   deploy-smoke:
     name: Build images + deploy stack + smoke test

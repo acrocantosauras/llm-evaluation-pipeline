@@ -441,6 +441,8 @@ Key points:
 - Project / API-key management endpoints require the `X-Admin-Token` header (`ADMIN_API_TOKEN`); they are disabled if it is not set in production.
 - Postgres/Redis/worker publish no ports; API, dashboard, Prometheus and Grafana bind to `127.0.0.1` by default.
 - The API and worker refuse to start with an insecure production configuration.
+- HTTPS: `--profile tls` adds a Caddy reverse proxy with automatic Let's Encrypt certificates.
+- A `backup` service takes scheduled `pg_dump` backups; Prometheus ships with alert rules.
 
 ## Future Production Infrastructure
 
