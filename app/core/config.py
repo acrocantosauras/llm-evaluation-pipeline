@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     # Explicit opt-in for the development-only "first project" auth fallback.
     # Never honored when APP_ENV is production or ci.
     ALLOW_DEV_AUTH_FALLBACK: bool = False
+    # Shared secret protecting project / API-key management endpoints
+    # (X-Admin-Token header). REQUIRED in production/ci: when unset there, the
+    # management endpoints are disabled (fail closed). Optional in development.
+    ADMIN_API_TOKEN: str = ""
 
     # CORS (production should NOT use ["*"])
     CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:5173"]
@@ -61,6 +65,30 @@ class Settings(BaseSettings):
     DASHBOARD_URL: str = "http://localhost:3000"
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+
+
+MIN_ADMIN_TOKEN_LENGTH = 24
+
+
+def validate_production_settings(settings: Settings) -> list[str]:
+    """Return a list of problems that make ``settings`` unsafe for production.
+
+    Only enforced when APP_ENV=production. Callers (API + worker startup) must
+    refuse to start when the list is non-empty.
+    """
+    if settings.APP_ENV != "production":
+        return []
+    problems: list[str] = []
+    if len(settings.ADMIN_API_TOKEN) < MIN_ADMIN_TOKEN_LENGTH:
+        problems.append(f"ADMIN_API_TOKEN must be set and at least {MIN_ADMIN_TOKEN_LENGTH} characters")
+    if "*" in settings.CORS_ORIGINS:
+        problems.append("CORS_ORIGINS must not contain '*' in production")
+    if settings.ALLOW_DEV_AUTH_FALLBACK:
+        problems.append("ALLOW_DEV_AUTH_FALLBACK must be false in production")
+    db_url = settings.DATABASE_URL
+    if "postgres:postgres@" in db_url or "@localhost" in db_url or db_url.startswith("sqlite"):
+        problems.append("DATABASE_URL uses an insecure default / local value")
+    return problems
 
 
 @lru_cache

@@ -191,24 +191,35 @@ def get_job_quality_gate(
             r["run_id"] for r in job.batch_results["results"] if r.get("status") == "completed" and "run_id" in r
         ]
         if run_ids:
-            from sqlalchemy import text
+            from app.db.models import EvaluationRun
 
-            query = text("""
-                SELECT
-                    AVG(relevance) as avg_relevance,
-                    AVG(latency_ms) as avg_latency,
-                    AVG(estimated_cost) as avg_cost
-                FROM evaluation_runs
-                WHERE id = ANY(:ids)
-            """)
-            result = db.execute(query, {"ids": [str(rid) for rid in run_ids]}).fetchone()
+            # Aggregate in Python (portable across PostgreSQL / SQLite). Only runs
+            # that belong to this project and job are considered.
+            runs = (
+                db.query(EvaluationRun)
+                .filter(
+                    EvaluationRun.id.in_([uuid.UUID(str(rid)) for rid in run_ids]),
+                    EvaluationRun.project_id == project.id,
+                )
+                .all()
+            )
 
+            def _avg(values: list) -> float | None:
+                vals = [float(v) for v in values if v is not None]
+                return sum(vals) / len(vals) if vals else None
+
+            supported = [
+                r.hallucination.get("fraction_supported")
+                for r in runs
+                if isinstance(r.hallucination, dict) and r.hallucination.get("fraction_supported") is not None
+            ]
             avg_results = {
-                "relevance": float(result[0]) if result[0] else 0,
-                "hallucination": {"fraction_supported": 1.0},  # simplified aggregation
-                "latency_ms": float(result[1]) if result[1] else 0,
-                "estimated_cost": float(result[2]) if result[2] else 0,
+                "relevance": _avg([r.relevance for r in runs]) or 0.0,
+                "latency_ms": _avg([r.latency_ms for r in runs]) or 0.0,
+                "estimated_cost": _avg([r.estimated_cost for r in runs]) or 0.0,
             }
+            if supported:
+                avg_results["hallucination"] = {"fraction_supported": _avg(supported)}
 
             gate_result = evaluate_gate(gate.thresholds, avg_results)
             return QualityGateResult(**gate_result)

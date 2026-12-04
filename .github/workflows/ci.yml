@@ -1,17 +1,27 @@
 name: CI
-on: [push]
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
-  test:
+  backend:
+    name: Backend (lint, migrations, tests)
     runs-on: ubuntu-latest
-
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16.6-alpine
         env:
           POSTGRES_DB: llm_eval_ci
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
+          POSTGRES_PASSWORD: ci-only-password
         ports:
           - 5432:5432
         options: >-
@@ -19,9 +29,8 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-
       redis:
-        image: redis:7-alpine
+        image: redis:7.4.1-alpine
         ports:
           - 6379:6379
         options: >-
@@ -29,17 +38,147 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-
+    env:
+      DATABASE_URL: postgresql+psycopg://postgres:ci-only-password@localhost:5432/llm_eval_ci
+      REDIS_URL: redis://localhost:6379/0
+      APP_ENV: ci
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v4
-      with:
-        python-version: "3.11"
-    - run: |
-        pip install -r requirements.txt
-        pip install -e ".[dev]"
-    - name: Run tests
-      env:
-        REDIS_URL: redis://localhost:6379/0
-        APP_ENV: ci
-      run: pytest -q
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+          pip install -e ".[dev]"
+      - name: Ruff lint
+        run: ruff check .
+      - name: Ruff format check
+        run: ruff format --check .
+      - name: Alembic upgrade -> downgrade -> upgrade
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+      - name: Models match migrations (no drift)
+        run: alembic check
+      - name: Tests (unit, API, worker, Redis queue; real Postgres + Redis available)
+        run: pytest -q
+      - name: Evaluation quality gate script
+        run: python scripts/evaluate_ci.py
+
+  dashboard:
+    name: Dashboard (lint, typecheck, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+
+  compose-config:
+    name: Compose / production config validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dev compose validates
+        run: docker compose -f docker-compose.yml config -q
+      - name: Production compose fails without required secrets
+        run: |
+          if docker compose -f docker-compose.prod.yml config -q 2>/dev/null; then
+            echo "prod compose must refuse to render without required secrets"; exit 1
+          fi
+      - name: Production compose validates with secrets
+        env:
+          POSTGRES_PASSWORD: ci-dummy-postgres-password
+          ADMIN_API_TOKEN: ci-dummy-admin-token-0123456789abcdef
+          GRAFANA_PASSWORD: ci-dummy-grafana-password
+          DASHBOARD_USER: ci
+          DASHBOARD_PASSWORD: ci-dummy-dashboard-password
+        run: |
+          docker compose -f docker-compose.prod.yml config -q
+          # postgres and redis must not publish ports; monitoring only on loopback
+          docker compose -f docker-compose.prod.yml config --format json > rendered.json
+          python3 - <<'PY'
+          import json, sys
+          svc = json.load(open("rendered.json"))["services"]
+          for name in ("postgres", "redis", "worker", "migrate"):
+              assert not svc[name].get("ports"), f"{name} must not publish ports"
+          for name in ("prometheus", "grafana", "api", "dashboard"):
+              for p in svc[name]["ports"]:
+                  assert p.get("host_ip") == "127.0.0.1", f"{name} must bind to loopback by default: {p}"
+          for name, s in svc.items():
+              assert not s["image"].endswith(":latest"), f"{name} uses a floating tag"
+          print("production exposure checks OK")
+          PY
+
+  deploy-smoke:
+    name: Build images + deploy stack + smoke test
+    runs-on: ubuntu-latest
+    needs: [backend, dashboard, compose-config]
+    timeout-minutes: 45
+    env:
+      COMPOSE_PROJECT_NAME: llmeval-ci
+      API_PORT: "18000"
+      DASHBOARD_PORT: "13000"
+      PROMETHEUS_PORT: "19090"
+      GRAFANA_PORT: "13001"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate throwaway secrets
+        run: |
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+            echo "ADMIN_API_TOKEN=$(openssl rand -hex 24)"
+            echo "GRAFANA_PASSWORD=$(openssl rand -hex 12)"
+            echo "DASHBOARD_USER=ci"
+            echo "DASHBOARD_PASSWORD=$(openssl rand -hex 12)"
+            echo "API_PORT=$API_PORT"
+            echo "DASHBOARD_PORT=$DASHBOARD_PORT"
+            echo "PROMETHEUS_PORT=$PROMETHEUS_PORT"
+            echo "GRAFANA_PORT=$GRAFANA_PORT"
+          } > .env
+          # mask them in logs
+          grep -E 'PASSWORD|TOKEN' .env | cut -d= -f2 | while read -r v; do echo "::add-mask::$v"; done
+      - name: Build all images
+        run: docker compose -f docker-compose.prod.yml build
+      - name: Start stack (migrate -> api/worker -> dashboard, prometheus, grafana)
+        run: docker compose -f docker-compose.prod.yml up -d --wait --wait-timeout 600
+      - name: Migration service exited 0
+        run: |
+          code=$(docker inspect --format '{{.State.ExitCode}}' "$(docker compose -f docker-compose.prod.yml ps -aq migrate)")
+          test "$code" = "0"
+      - name: Bootstrap dashboard API key and restart dashboard
+        run: |
+          set -a; . ./.env; set +a
+          pid=$(curl -sf -X POST "http://127.0.0.1:$API_PORT/api/v1/projects" -H "X-Admin-Token: $ADMIN_API_TOKEN" -H 'Content-Type: application/json' -d '{"name":"dashboard"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+          key=$(curl -sf -X POST "http://127.0.0.1:$API_PORT/api/v1/projects/$pid/api-keys" -H "X-Admin-Token: $ADMIN_API_TOKEN" -H 'Content-Type: application/json' -d '{"name":"dashboard"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["key"])')
+          echo "::add-mask::$key"
+          echo "EVAL_API_KEY=$key" >> .env
+          docker compose -f docker-compose.prod.yml up -d --wait dashboard
+      - name: Smoke test (API, worker, gates, regressions, dashboard, Prometheus, Grafana)
+        run: |
+          set -a; . ./.env; set +a
+          API_URL="http://127.0.0.1:$API_PORT" \
+          DASHBOARD_URL="http://127.0.0.1:$DASHBOARD_PORT" \
+          PROMETHEUS_URL="http://127.0.0.1:$PROMETHEUS_PORT" \
+          GRAFANA_URL="http://127.0.0.1:$GRAFANA_PORT" GRAFANA_USER=admin \
+          JOB_TIMEOUT=900 \
+          python3 scripts/smoke_test.py
+      - name: Dump service logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.prod.yml logs --no-color --tail=200
+      - name: Tear down
+        if: always()
+        run: docker compose -f docker-compose.prod.yml down -v

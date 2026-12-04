@@ -20,6 +20,9 @@ models/
 
 # Secrets
 .env
+.env.*
+!.env.example
+!.env.production.example
 dashboard/.env
 
 # Temp files

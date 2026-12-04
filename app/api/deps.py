@@ -275,3 +275,30 @@ def rate_limit_api(
     if not allowed:
         metrics.inc_rate_limited()
         raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again later.")
+
+
+# ── Admin (project / API-key management) ───────────────────────────────────────
+
+
+def require_admin(request: Request) -> None:
+    """Guard project and API-key management endpoints with ADMIN_API_TOKEN.
+
+    - production/ci: token MUST be configured and supplied via ``X-Admin-Token``;
+      if it is not configured the endpoints are disabled (503), never open.
+    - development: open when no token is configured (local convenience); once a
+      token is configured it is enforced.
+    """
+    from app.core.config import get_settings
+    from app.core.security import verify_admin_token
+
+    settings = get_settings()
+    strict = settings.APP_ENV in ("production", "ci")
+    expected = settings.ADMIN_API_TOKEN
+
+    if not expected:
+        if strict:
+            raise HTTPException(status_code=503, detail="Admin API disabled: ADMIN_API_TOKEN is not configured")
+        return
+
+    if not verify_admin_token(request.headers.get("X-Admin-Token", ""), expected):
+        raise HTTPException(status_code=401, detail="Missing or invalid admin token")

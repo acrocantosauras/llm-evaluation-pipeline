@@ -1,5 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  output: "standalone",
   async rewrites() {
     // NOTE: /api/* is intentionally NOT rewritten here. It is handled by the
     // server-side proxy route (src/app/api/[...path]/route.ts) which injects the
